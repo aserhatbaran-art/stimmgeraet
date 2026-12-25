@@ -36,7 +36,7 @@ export class Tracker {
    * @param {number} [o.startSnr=8]       Mindestabstand zum Rauschen (dB) für einen neuen Ton
    * @param {number} [o.keepSnr=3]        Mindestabstand zum Rauschen (dB) für einen verfolgten Ton
    * @param {number} [o.moveClarity=0.7]  Messungen unter dieser Klarheit …
-   * @param {number} [o.moveSnr=6]        … oder unter diesem Rauschabstand (dB) gelten als schwach: Knapp über dem
+   * @param {number} [o.moveSnr=8]        … oder unter diesem Rauschabstand (dB) gelten als schwach: Knapp über dem
    *                                      Raumrauschen schwanken sie langsam um mehrere Cent. Sie bewegen den Zeiger
    *                                      nur sehr langsam (vierfache Varianz, keine Geschwindigkeit), damit er beim
    *                                      Ausklingen ruhig bleibt und trotzdem dem Tonhöhenverlauf folgt.
@@ -59,7 +59,7 @@ export class Tracker {
     this.startSnr = o.startSnr ?? 8;
     this.keepSnr = o.keepSnr ?? 3;
     this.moveClarity = o.moveClarity ?? 0.7;
-    this.moveSnr = o.moveSnr ?? 6;
+    this.moveSnr = o.moveSnr ?? 8;
     this.weakFrames = o.weakFrames ?? 5;
     this.window = o.window ?? 45;
     this.staleMs = o.staleMs ?? 200;
@@ -117,9 +117,10 @@ export class Tracker {
   /**
    * @param {{freq: number|null, clarity: number, rms: number}} r Rohmessung
    * @param {number} now Zeit in Millisekunden
-   * @returns {{freq: number|null, stale: boolean, weak: boolean, levelDb: number, floorDb: number}}
+   * @returns {{freq: number|null, stale: boolean, weak: boolean, age: number, levelDb: number, floorDb: number}}
    *          freq: anzuzeigende Frequenz oder null; stale: Ton ist gerade nicht messbar (Anzeige blass);
-   *          weak: Ton ist hörbar, aber zu leise für eine sichere Messung (Hinweis: kräftiger zupfen)
+   *          weak: Ton ist hörbar, aber zu leise für eine sichere Messung (Hinweis: kräftiger zupfen);
+   *          age: Millisekunden seit dem letzten Anschlag bzw. Beginn des Tons
    */
   update(r, now) {
     const db = 20 * Math.log10(Math.max(r.rms || 0, 1e-10));
@@ -345,6 +346,7 @@ export class Tracker {
       freq: this.x === null ? null : toFreq(this.x),
       stale: this.x !== null && now - this.lastAccept > this.staleMs,
       weak: this.x !== null && now - this.lastAccept <= this.staleMs && now - this.lastMove > 150,
+      age: this.x === null ? 0 : now - Math.max(this.trackStart, this.lastOnset),
       levelDb: db,
       floorDb: this.floorDb ?? -100,
     };

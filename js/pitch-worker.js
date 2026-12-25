@@ -17,10 +17,12 @@ let tracker = null;
 self.onmessage = ({ data }) => {
   if (data.sampleRate) {
     detector = new PitchDetector(data.sampleRate);
+    detector.setRange(data.range ?? null);
     tracker = new Tracker({ range: data.range ?? null });
     return;
   }
   if ('range' in data) {
+    detector?.setRange(data.range);
     tracker?.setRange(data.range);
     return;
   }

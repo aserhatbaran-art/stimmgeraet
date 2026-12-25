@@ -4,13 +4,14 @@
  * Eine neue Version wird beim nächsten Öffnen geladen; die App lädt sich dann einmal neu.
  * Bei Änderungen an der Dateiliste die Versionsnummer erhöhen.
  */
-const CACHE = 'stimmgeraet-v4';
+const CACHE = 'stimmgeraet-v5';
 const FILES = [
   './',
   'index.html',
   'css/style.css',
   'js/app.js',
   'js/audio.js',
+  'js/judge.js',
   'js/pitch.js',
   'js/pitch-worker.js',
   'js/tracker.js',

@@ -8,13 +8,17 @@ import { Tracker } from './tracker.js';
 
 const INTERVAL_MS = 20;
 const WINDOW_SECONDS = 0.17; // Länge des Messfensters
+const MUTE_MS = 1500; // so lange darf das Mikrofon stumm geschaltet sein, bevor es als unterbrochen gilt
 
 export class Tuner {
   /**
    * @param {(result: {freq: number|null, stale: boolean, weak: boolean, levelDb: number, floorDb: number, ms: number}) => void} onResult
+   * @param {() => void} [onLost] Das Mikrofon wurde von außen beendet (Anruf, andere App, Berechtigung
+   *                              entzogen). Der Tuner ist dann bereits gestoppt.
    */
-  constructor(onResult) {
+  constructor(onResult, onLost = () => {}) {
     this.onResult = onResult;
+    this.onLost = onLost;
     this.ctx = null;
     this.stream = null;
     this.timer = null;
@@ -47,6 +51,7 @@ export class Tuner {
   setRange(range) {
     this.range = range;
     this.worker?.postMessage({ range });
+    this.local?.detector.setRange(range);
     this.local?.tracker.setRange(range);
   }
 
@@ -55,9 +60,12 @@ export class Tuner {
    * @param {number} [options.testFreq]  statt des Mikrofons einen künstlichen Ton einspeisen (Testmodus)
    * @param {number} [options.testDelay] der Testton setzt erst nach so vielen Millisekunden ein
    * @param {number} [options.testLevel] Pegel des Testtons in dBFS (Standard −20)
+   * @param {() => boolean} [options.wanted] wird gefragt, sobald das Mikrofon freigegeben ist. false (z. B. App
+   *                                     inzwischen im Hintergrund) → Mikrofon sofort wieder abschalten
+   * @returns {Promise<boolean>} true, wenn der Tuner läuft
    */
-  async start({ testFreq, testDelay = 0, testLevel = -20 } = {}) {
-    if (this.running || this.starting) return;
+  async start({ testFreq, testDelay = 0, testLevel = -20, wanted = () => true } = {}) {
+    if (this.running || this.starting) return this.running;
     this.starting = true;
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -78,6 +86,11 @@ export class Tuner {
           audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
           video: false,
         });
+        if (!wanted()) {
+          this._release();
+          return false;
+        }
+        this._watch(this.stream);
         source = this.ctx.createMediaStreamSource(this.stream);
       }
 
@@ -96,6 +109,7 @@ export class Tuner {
         this.worker?.terminate();
         this.worker = null;
         this.local = { detector: new PitchDetector(sampleRate), tracker: new Tracker({ range: this.range }) };
+        this.local.detector.setRange(this.range);
         this.buffer = new Float32Array(size);
       };
       try {
@@ -126,6 +140,7 @@ export class Tuner {
           this.onResult(result);
         }
       }, INTERVAL_MS);
+      return true;
     } catch (err) {
       this._release();
       throw err;
@@ -138,6 +153,22 @@ export class Tuner {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
     this._release();
+  }
+
+  /** Meldet, wenn das Mikrofon von außen beendet oder länger stumm geschaltet wird. */
+  _watch(stream) {
+    const lost = () => {
+      if (this.stream !== stream) return; // schon beendet oder neu gestartet
+      this.stop();
+      this.onLost();
+    };
+    for (const track of stream.getAudioTracks()) {
+      track.addEventListener('ended', lost);
+      // Kurze Stummschaltungen sind normal (z. B. direkt nach dem Start)
+      const muted = () => setTimeout(() => track.muted && lost(), MUTE_MS);
+      track.addEventListener('mute', muted);
+      if (track.muted) muted(); // schon beim Einschalten stumm, z. B. während eines Anrufs
+    }
   }
 
   /** Nach einer Nutzer-Geste aufrufen, falls der Browser den Audio-Kontext angehalten hat. */

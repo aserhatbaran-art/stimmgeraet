@@ -177,6 +177,10 @@ button {
 .meter[data-state='high'] {
   --accent: var(--high);
 }
+/* Unklar, welche Saite klingt: weder Richtungsfarbe noch Pfeil */
+.meter[data-state='unsure'] {
+  --accent: var(--text);
+}
 
 /* Notenname mit Richtungspfeilen: Der leuchtende Pfeil zeigt, wohin der Marker wandern muss */
 .note-row {

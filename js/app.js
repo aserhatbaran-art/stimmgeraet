@@ -1,13 +1,11 @@
 import { Tuner } from './audio.js';
 import { TonePlayer } from './tone.js';
-import { TUNINGS, midiToFreq, freqToMidi, centsBetween, noteName, noteOctave, nearestString } from './tunings.js';
+import { TUNINGS, midiToFreq, freqToMidi, centsBetween, noteName, noteOctave } from './tunings.js';
+import { TuningJudge, assignString } from './judge.js';
 
 const STORAGE_KEY = 'stimmgeraet.settings.v1';
 const SCALE_RANGE = 50; // Skala reicht einen Viertelton nach unten und oben
-const IN_TUNE_ENTER = 3; // grün ab dieser Abweichung (Cent) …
-const IN_TUNE_LEAVE = 5; // … und erst ab dieser wieder nicht mehr grün (kein Flackern an der Grenze)
 const SLIGHTLY = 12; // bis hier „etwas“ höher/tiefer
-const IN_TUNE_HOLD_MS = 300; // so lange muss die Saite grün bleiben, bis sie als gestimmt gilt
 const MARKER_TAU_MS = 30; // Trägheit der Markerbewegung (nur Optik, die Messwerte sind schon geglättet)
 const A4_MIN = 430;
 const A4_MAX = 450;
@@ -82,12 +80,10 @@ const settings = loadSettings();
 let locked = null; // Index der fest gewählten Saite, null = automatische Erkennung
 let refMode = false; // Saiten-Tasten spielen den Referenzton
 let playing = null; // Index der Saite, deren Referenzton läuft ('a4' im chromatischen Modus)
-const tuned = new Set(); // in dieser Sitzung bereits gestimmte Saiten
+let toneEnd = -Infinity; // Ende des letzten Referenztons
+const judge = new TuningJudge(); // entscheidet, wann eine Saite gestimmt ist, und merkt sich die gestimmten
 
 let shownTarget = null; // MIDI-Nummer des angezeigten Zieltons, null = kein Ton
-let inTune = false;
-let okSince = 0;
-let confirmed = false;
 
 const isChromatic = () => settings.instrument === 'chromatic';
 
@@ -212,7 +208,7 @@ function updateStringStates(active) {
     const i = Number(button.dataset.index);
     button.classList.toggle('active', i === active);
     button.classList.toggle('locked', i === locked && !refMode);
-    button.classList.toggle('tuned', tuned.has(i));
+    button.classList.toggle('tuned', judge.tuned.has(i));
     button.classList.toggle('playing', i === playing);
   }
   el.auto.setAttribute('aria-pressed', String(locked === null));
@@ -227,9 +223,7 @@ function setNote(midi) {
 /** Ruhezustand: kein Ton zu hören. Der Marker verschwindet. */
 function showIdle() {
   shownTarget = null;
-  inTune = false;
-  okSince = 0;
-  confirmed = false;
+  judge.silence();
   el.meter.dataset.state = 'idle';
   el.meter.classList.remove('stale', 'weak');
 
@@ -262,7 +256,7 @@ function showIdle() {
 
 // ---------- Messergebnisse ----------
 
-function onResult({ freq, stale, weak, levelDb, floorDb, ms }) {
+function onResult({ freq, stale, weak, age, levelDb, floorDb, ms }) {
   // Pegelbalken: Abstand zum Rauschen (0 … 30 dB)
   const snr = levelDb - floorDb;
   el.level.style.transform = `scaleX(${Math.max(0, Math.min(1, snr / 30)).toFixed(3)})`;
@@ -273,14 +267,18 @@ function onResult({ freq, stale, weak, levelDb, floorDb, ms }) {
     if (shownTarget !== null) showIdle();
     return;
   }
+  const now = performance.now();
+  if (now - age < toneEnd + 300) return; // Nachklang des Referenztons aus dem eigenen Lautsprecher
 
   let targetMidi;
   let stringIndex = null;
+  let nearest = null;
+  let doubt = null; // nicht eindeutig, welche Saite klingt → keine Drehrichtung nennen
   if (isChromatic()) {
     targetMidi = Math.round(freqToMidi(freq, settings.a4));
   } else {
     const { strings } = currentTuning();
-    stringIndex = locked ?? nearestString(freq, strings, settings.a4);
+    ({ index: stringIndex, nearest, doubt } = assignString(freq, strings, locked, settings.a4));
     targetMidi = strings[stringIndex];
   }
   const targetFreq = midiToFreq(targetMidi, settings.a4);
@@ -291,36 +289,31 @@ function onResult({ freq, stale, weak, levelDb, floorDb, ms }) {
   setMarker(cents, changed);
   setNote(targetMidi);
 
-  // Grün mit Hysterese, damit die Farbe an der Grenze nicht flackert
-  inTune = Math.abs(cents) <= (inTune && !changed ? IN_TUNE_LEAVE : IN_TUNE_ENTER);
-  el.meter.dataset.state = inTune ? 'ok' : cents < 0 ? 'low' : 'high';
+  if (doubt) judge.silence();
+  else if (judge.update({ key: stringIndex ?? targetMidi, cents, age, stale, weak }, now)) {
+    if (settings.vibrate && navigator.userActivation?.hasBeenActive !== false) navigator.vibrate?.(40);
+  }
+  el.meter.dataset.state = doubt ? 'unsure' : judge.inTune ? 'ok' : cents < 0 ? 'low' : 'high';
   el.meter.classList.toggle('stale', stale);
   el.meter.classList.toggle('weak', weak && !stale);
 
-  setText(el.hint, hintFor(cents));
+  setText(el.hint, doubt === 'other' ? 'Andere Saite?' : doubt ? 'Welche Saite ist das?' : hintFor(cents, stale || weak));
   if (stale) setText(el.sub, 'Ton ist verklungen – neu anzupfen');
+  else if (doubt === 'other') {
+    const { strings } = currentTuning();
+    setText(el.sub, `Klingt wie ${fullName(strings[nearest])} · nur ${cents < 0 ? 'höher' : 'tiefer'}, wenn es Saite ${strings.length - locked} ist`);
+  } else if (doubt) setText(el.sub, `Klingt wie ${fullName(Math.round(freqToMidi(freq, settings.a4)))} · bitte Saite unten antippen`);
   else if (weak) setText(el.sub, 'Sehr leise – kräftiger zupfen oder Handy näher halten');
   else if (Math.abs(cents) > SCALE_RANGE) setText(el.sub, `Klingt wie ${fullName(Math.round(freqToMidi(freq, settings.a4)))} · Ziel ${fullName(targetMidi)}`);
   else setText(el.sub, `${fmtHz(freq)} · Ziel ${fmtHz(targetFreq)}`);
 
-  if (inTune && !stale && !weak) {
-    if (changed || !okSince) okSince = performance.now();
-    if (!confirmed && performance.now() - okSince >= IN_TUNE_HOLD_MS) {
-      confirmed = true;
-      if (stringIndex !== null) tuned.add(stringIndex);
-      if (settings.vibrate && navigator.userActivation?.hasBeenActive !== false) navigator.vibrate?.(40);
-    }
-  } else if (!inTune) {
-    okSince = 0;
-    confirmed = false;
-  } else {
-    okSince = 0; // grün, aber veraltet oder zu leise: Haltezeit neu beginnen
-  }
   updateStringStates(stringIndex);
 }
 
-function hintFor(cents) {
-  if (inTune) return 'Gestimmt ✓';
+/** @param {boolean} faint Ton ist verklungen oder zu leise */
+function hintFor(cents, faint) {
+  if (judge.confirmed) return 'Gestimmt ✓';
+  if (judge.inTune) return faint ? 'Noch einmal anzupfen' : 'Klingen lassen …'; // im grünen Feld, aber noch nicht sicher
   const abs = Math.abs(cents);
   if (cents < 0) return abs > SCALE_RANGE ? 'Viel zu tief – höher stimmen' : abs <= SLIGHTLY ? 'Etwas höher stimmen' : 'Höher stimmen';
   return abs > SCALE_RANGE ? 'Viel zu hoch – tiefer stimmen' : abs <= SLIGHTLY ? 'Etwas tiefer stimmen' : 'Tiefer stimmen';
@@ -328,7 +321,7 @@ function hintFor(cents) {
 
 // ---------- Mikrofon ----------
 
-const tuner = new Tuner(onResult);
+const tuner = new Tuner(onResult, onMicLost);
 const tone = new TonePlayer();
 const params = new URLSearchParams(location.search);
 const testFreq = Number(params.get('test')) || 0; // Testmodus: künstlicher Ton statt Mikrofon
@@ -361,8 +354,10 @@ const ERRORS = {
 async function startTuner() {
   el.error.hidden = true;
   try {
-    await tuner.start({ testFreq, testDelay, testLevel });
-    requestWakeLock();
+    // Wer die App verlässt, während das Mikrofon noch startet, soll nicht im Hintergrund abgehört werden
+    const started = await tuner.start({ testFreq, testDelay, testLevel, wanted: () => !document.hidden });
+    if (started) requestWakeLock();
+    else if (document.hidden) resumeOnReturn = true;
   } catch (err) {
     el.error.textContent = ERRORS[err.name] ?? `Das Mikrofon konnte nicht gestartet werden (${err.name}).`;
     el.error.hidden = false;
@@ -376,6 +371,13 @@ function stopTuner() {
   wakeLock = null;
   el.level.style.transform = 'scaleX(0)';
   showIdle();
+}
+
+/** Das Mikrofon wurde von außen beendet, z. B. durch einen Anruf. */
+function onMicLost() {
+  stopTuner();
+  el.error.textContent = 'Das Mikrofon wurde unterbrochen (z. B. durch einen Anruf). Bitte wieder einschalten.';
+  el.error.hidden = false;
 }
 
 async function requestWakeLock() {
@@ -418,6 +420,7 @@ function playTone(which) {
 
 tone.onstop = () => {
   playing = null;
+  toneEnd = performance.now();
   showIdle();
 };
 
@@ -426,7 +429,7 @@ function resetSelection() {
   playing = null;
   locked = null;
   refMode = false;
-  tuned.clear();
+  judge.reset();
 }
 
 // ---------- Bedienung ----------
@@ -493,6 +496,7 @@ function changeA4(delta) {
   settings.a4 = Math.min(A4_MAX, Math.max(A4_MIN, settings.a4 + delta));
   saveSettings();
   if (tone.playing) tone.stop();
+  judge.reset(); // andere Zieltöne: keine Saite gilt mehr als gestimmt
   tuner.setRange(instrumentRange());
   renderSettings();
   showIdle();

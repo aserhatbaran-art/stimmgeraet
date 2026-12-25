@@ -19,7 +19,7 @@ export class PitchDetector {
   /**
    * @param {number} sampleRate Abtastrate in Hz
    * @param {object} [options]
-   * @param {number} [options.minFreq=60]     tiefste erkennbare Frequenz
+   * @param {number} [options.minFreq=60]     tiefste erkennbare Frequenz (tiefer nur mit setRange)
    * @param {number} [options.maxFreq=1400]   höchste erkennbare Frequenz
    * @param {number} [options.threshold=0.93] Anteil des höchsten Maximums, ab dem ein früheres Maximum gewählt wird
    * @param {number} [options.octaveThreshold=0.8] Oktavprüfung: Die halbe (bzw. drittel) Periode wird gewählt, wenn ihr
@@ -36,6 +36,7 @@ export class PitchDetector {
   constructor(sampleRate, options = {}) {
     this.sampleRate = sampleRate;
     this.minFreq = options.minFreq ?? 60;
+    this.deepFreq = null; // tiefere Grenze für schlaffe Basssaiten, siehe setRange
     this.maxFreq = options.maxFreq ?? 1400;
     this.threshold = options.threshold ?? 0.93;
     this.octaveThreshold = options.octaveThreshold ?? 0.8;
@@ -53,10 +54,29 @@ export class PitchDetector {
   }
 
   /**
+   * Tonumfang des Instruments. Reicht er unter minFreq (neue, noch schlaffe Basssaite, Drop D: 49 Hz),
+   * wird dort gesucht – aber nur, wenn darüber kein Ton zu finden ist: Bei zwei gleichzeitig
+   * klingenden Saiten gibt es oft eine gemeinsame, viel tiefere Periode, die kein Ton ist.
+   * @param {[number, number]|null} range [tiefste, höchste] Frequenz in Hz; null = alle Töne ab minFreq
+   */
+  setRange(range) {
+    const lowest = Array.isArray(range) ? Number(range[0]) : NaN;
+    // 3 % Abstand, damit ein Ton genau an der Grenze nicht durch die Messstreuung wegfällt
+    this.deepFreq = lowest > 0 && lowest < this.minFreq ? Math.max(45, lowest * 0.97) : null;
+  }
+
+  /**
    * @param {Float32Array|number[]} input Zeitsignal, jüngste Samples am Ende (z. B. 4096 Samples)
    * @returns {{freq: number|null, clarity: number, rms: number}}
    */
   detect(input) {
+    const result = this._detect(input, this.minFreq);
+    if (result.freq !== null || this.deepFreq === null || result.rms < this.minRms) return result;
+    const deep = this._detect(input, this.deepFreq);
+    return deep.freq !== null && deep.freq < this.minFreq ? deep : result;
+  }
+
+  _detect(input, minFreq) {
     const n = input.length;
 
     // Nur den Teil auswerten, in dem schon Ton liegt (kurz nach dem Anschlag ist der Anfang noch still)
@@ -76,9 +96,9 @@ export class PitchDetector {
     // Grobsuche zuerst im jüngsten, kurzen Abschnitt: reicht für höhere Töne und reagiert
     // am schnellsten. Tiefe Töne brauchen mehr Perioden → dann den ganzen Abschnitt nehmen.
     const short = Math.min(len, this.minWindow);
-    let coarse = this._coarse(input, n - short, short);
+    let coarse = this._coarse(input, n - short, short, minFreq);
     if (len > short && (!coarse || coarse * this.periods > short)) {
-      coarse = this._coarse(input, start, len) || coarse;
+      coarse = this._coarse(input, start, len, minFreq) || coarse;
     }
     if (!coarse) return { freq: null, clarity: 0, rms };
 
@@ -97,7 +117,7 @@ export class PitchDetector {
     // Die Feinsuche muss im Fenster laufen, aus dem m stammt (evtl. wurde danach ein anderes geladen)
     if (this._len !== m.len) this._load(input, m.len);
     const freq = this.sampleRate / this._refine(m.lag, m.clarity);
-    if (freq < this.minFreq || freq > this.maxFreq) return { freq: null, clarity: m.clarity, rms };
+    if (freq < minFreq || freq > this.maxFreq) return { freq: null, clarity: m.clarity, rms };
     return { freq, clarity: m.clarity, rms };
   }
 
@@ -161,7 +181,7 @@ export class PitchDetector {
    * Grobsuche im Abschnitt input[start … start+len). Liefert die ungefähre Periode
    * in Samples der vollen Abtastrate oder 0, wenn kein Ton gefunden wurde.
    */
-  _coarse(input, start, len) {
+  _coarse(input, start, len, minFreq) {
     const D = this.decimation;
     const n = Math.floor(len / D);
     if (!this._y || this._y.length < n) this._y = new Float64Array(Math.floor(input.length / D));
@@ -184,7 +204,7 @@ export class PitchDetector {
     if (energy === 0) return 0;
 
     const rate = this.sampleRate / D;
-    const maxLag = Math.min(Math.floor(rate / this.minFreq) + 2, (n >> 1) - 1);
+    const maxLag = Math.min(Math.floor(rate / minFreq) + 2, (n >> 1) - 1);
     const minLag = Math.max(2, Math.floor(rate / this.maxFreq));
     if (maxLag <= minLag) return 0;
     if (!this._nsdf || this._nsdf.length < maxLag + 2) this._nsdf = new Float64Array(maxLag + 2);

@@ -15,6 +15,7 @@ const SECONDS = 3.5;
 /** Neue Verarbeitung: Erkennung + Tracker. Liefert je Takt die angezeigte Frequenz oder null. */
 export function newPipeline(options = {}) {
   const detector = new PitchDetector(SR);
+  detector.setRange(options.range ?? null);
   const tracker = new Tracker(options);
   return (buffer, now) => {
     const out = tracker.update(detector.detect(buffer), now);
